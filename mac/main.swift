@@ -1,0 +1,388 @@
+// deskflow-files — Mac agent
+//
+// Serves the files currently on the macOS pasteboard to the Windows receiver,
+// on demand. Nothing crosses the network when you copy: the receiver asks for
+// the files only when you press Ctrl+V in Windows Explorer.
+//
+// Endpoints (all require the header `X-Token: <token>`):
+//   GET /status            -> clipboard change counter, seconds since last change, whether it holds files
+//   GET /manifest          -> list of files (recursive) for the current clipboard, with a snapshot id
+//   GET /file?id=N&i=K     -> raw bytes of entry K of snapshot N
+
+import AppKit
+import Foundation
+import Network
+
+// MARK: - Logging
+
+let isoFormatter = ISO8601DateFormatter()
+
+func log(_ message: String) {
+    let line = "[\(isoFormatter.string(from: Date()))] \(message)\n"
+    FileHandle.standardError.write(line.data(using: .utf8)!)
+}
+
+// MARK: - Config
+
+struct Config {
+    var port: UInt16 = 24801
+    var token: String = ""
+    var maxTotalBytes: Int64 = 4 * 1024 * 1024 * 1024
+
+    static func load() -> Config {
+        var path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/deskflow-files/config.json").path
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--config"), i + 1 < args.count { path = args[i + 1] }
+
+        guard let data = FileManager.default.contents(atPath: path),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            log("config not found or invalid: \(path)")
+            exit(2)
+        }
+        var cfg = Config()
+        if let p = json["port"] as? Int, p > 0, p < 65536 { cfg.port = UInt16(p) }
+        if let t = json["token"] as? String { cfg.token = t }
+        if let mb = json["maxTotalMB"] as? Int, mb > 0 { cfg.maxTotalBytes = Int64(mb) * 1024 * 1024 }
+        guard cfg.token.count >= 16 else {
+            log("token missing or too short (min 16 chars) in \(path)")
+            exit(2)
+        }
+        return cfg
+    }
+}
+
+// MARK: - Clipboard
+
+struct Entry {
+    let rel: String      // path relative to the clipboard root, "/" separated
+    let abs: String      // absolute path on this Mac
+    let size: Int64
+    let isDir: Bool
+}
+
+struct Snapshot {
+    let id: Int
+    let roots: [String]
+    let entries: [Entry]
+    let totalBytes: Int64
+}
+
+/// Lives on the main thread. Tracks pasteboard changes and builds file snapshots.
+final class Clipboard {
+    private(set) var changeCount: Int
+    private var lastChangeUptime: TimeInterval
+    private var snapshots: [Int: Snapshot] = [:]
+
+    init() {
+        changeCount = NSPasteboard.general.changeCount
+        // Whatever is on the clipboard when the agent starts counts as "old".
+        lastChangeUptime = ProcessInfo.processInfo.systemUptime - 365 * 24 * 3600
+    }
+
+    func poll() {
+        let current = NSPasteboard.general.changeCount
+        if current != changeCount {
+            changeCount = current
+            lastChangeUptime = ProcessInfo.processInfo.systemUptime
+            snapshots = snapshots.filter { $0.key >= current - 1 }
+        }
+    }
+
+    var secondsSinceChange: Double {
+        ProcessInfo.processInfo.systemUptime - lastChangeUptime
+    }
+
+    /// Only looks at the declared types, it does not read the contents.
+    var hasFiles: Bool {
+        NSPasteboard.general.types?.contains(.fileURL) ?? false
+    }
+
+    func snapshot() -> Snapshot? {
+        poll()
+        if let cached = snapshots[changeCount] { return cached }
+
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        guard let urls = NSPasteboard.general.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
+              !urls.isEmpty else { return nil }
+
+        var roots: [String] = []
+        var entries: [Entry] = []
+        var total: Int64 = 0
+        var usedNames = Set<String>()
+        let fm = FileManager.default
+
+        for url in urls {
+            let src = url.standardizedFileURL
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: src.path, isDirectory: &isDir) else { continue }
+
+            let rootName = uniqueName(src.lastPathComponent, used: &usedNames)
+            roots.append(rootName)
+
+            if !isDir.boolValue {
+                let size = fileSize(src)
+                entries.append(Entry(rel: rootName, abs: src.path, size: size, isDir: false))
+                total += size
+                continue
+            }
+
+            entries.append(Entry(rel: rootName, abs: src.path, size: 0, isDir: true))
+            let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
+            guard let walker = fm.enumerator(at: src, includingPropertiesForKeys: keys) else { continue }
+            let basePath = src.path.hasSuffix("/") ? src.path : src.path + "/"
+
+            for case let child as URL in walker {
+                let values = try? child.resourceValues(forKeys: Set(keys))
+                if values?.isSymbolicLink == true { continue }          // never follow links out of the tree
+                if child.lastPathComponent == ".DS_Store" { continue }
+                let childPath = child.standardizedFileURL.path
+                guard childPath.hasPrefix(basePath) else { continue }
+                let rel = rootName + "/" + String(childPath.dropFirst(basePath.count))
+                if values?.isDirectory == true {
+                    entries.append(Entry(rel: rel, abs: childPath, size: 0, isDir: true))
+                } else {
+                    let size = Int64(values?.fileSize ?? 0)
+                    entries.append(Entry(rel: rel, abs: childPath, size: size, isDir: false))
+                    total += size
+                }
+            }
+        }
+
+        guard !entries.isEmpty else { return nil }
+        let snap = Snapshot(id: changeCount, roots: roots, entries: entries, totalBytes: total)
+        snapshots[changeCount] = snap
+        return snap
+    }
+
+    func snapshot(id: Int) -> Snapshot? { snapshots[id] }
+
+    private func fileSize(_ url: URL) -> Int64 {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
+    private func uniqueName(_ name: String, used: inout Set<String>) -> String {
+        var candidate = name
+        var n = 2
+        while used.contains(candidate.lowercased()) {
+            let ext = (name as NSString).pathExtension
+            let stem = (name as NSString).deletingPathExtension
+            candidate = ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)"
+            n += 1
+        }
+        used.insert(candidate.lowercased())
+        return candidate
+    }
+}
+
+// MARK: - HTTP
+
+struct Request {
+    let method: String
+    let path: String
+    let query: [String: String]
+    let headers: [String: String]
+}
+
+func parseRequest(_ head: Data) -> Request? {
+    guard let text = String(data: head, encoding: .utf8) else { return nil }
+    let lines = text.components(separatedBy: "\r\n")
+    let parts = lines.first?.split(separator: " ") ?? []
+    guard parts.count >= 2 else { return nil }
+
+    var headers: [String: String] = [:]
+    for line in lines.dropFirst() {
+        guard let colon = line.firstIndex(of: ":") else { continue }
+        let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+        let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        headers[key] = value
+    }
+
+    let comps = URLComponents(string: String(parts[1]))
+    var query: [String: String] = [:]
+    for item in comps?.queryItems ?? [] { query[item.name] = item.value ?? "" }
+    return Request(method: String(parts[0]), path: comps?.path ?? "/", query: query, headers: headers)
+}
+
+func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+    let x = Array(a.utf8), y = Array(b.utf8)
+    var diff = UInt8(x.count == y.count ? 0 : 1)
+    for i in 0..<max(x.count, y.count) {
+        diff |= (i < x.count ? x[i] : 0) ^ (i < y.count ? y[i] : 0)
+    }
+    return diff == 0
+}
+
+final class Connection {
+    private let conn: NWConnection
+    private let queue: DispatchQueue
+    private let server: Server
+    private var buffer = Data()
+    private static let headerEnd = Data("\r\n\r\n".utf8)
+    private static let chunkSize = 1024 * 1024
+
+    init(_ conn: NWConnection, queue: DispatchQueue, server: Server) {
+        self.conn = conn
+        self.queue = queue
+        self.server = server
+    }
+
+    func start() {
+        conn.start(queue: queue)
+        receive()
+    }
+
+    private func receive() {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, done, error in
+            if let data = data { self.buffer.append(data) }
+            if let range = self.buffer.range(of: Connection.headerEnd) {
+                self.handle(self.buffer.subdata(in: 0..<range.lowerBound))
+                return
+            }
+            if self.buffer.count > 16384 || done || error != nil {
+                self.conn.cancel()
+                return
+            }
+            self.receive()
+        }
+    }
+
+    private func handle(_ head: Data) {
+        guard let req = parseRequest(head), req.method == "GET" else {
+            return respond(400, json: ["error": "bad request"])
+        }
+        guard constantTimeEquals(req.headers["x-token"] ?? "", server.config.token) else {
+            log("rejected request from \(conn.endpoint): bad token")
+            return respond(401, json: ["error": "unauthorized"])
+        }
+
+        switch req.path {
+        case "/status":
+            let body: [String: Any] = DispatchQueue.main.sync {
+                let cb = server.clipboard
+                cb.poll()
+                return [
+                    "changeCount": cb.changeCount,
+                    "secondsSinceChange": cb.secondsSinceChange,
+                    "hasFiles": cb.hasFiles,
+                ]
+            }
+            respond(200, json: body)
+
+        case "/manifest":
+            let snap: Snapshot? = DispatchQueue.main.sync { server.clipboard.snapshot() }
+            guard let snap = snap else { return respond(404, json: ["error": "no files on clipboard"]) }
+            if snap.totalBytes > server.config.maxTotalBytes {
+                return respond(413, json: ["error": "too large", "totalBytes": snap.totalBytes])
+            }
+            log("manifest \(snap.id): \(snap.roots.count) item(s), \(snap.entries.count) entr(ies), \(snap.totalBytes) bytes")
+            respond(200, json: [
+                "id": snap.id,
+                "roots": snap.roots,
+                "totalBytes": snap.totalBytes,
+                "entries": snap.entries.map { ["path": $0.rel, "size": $0.size, "dir": $0.isDir] },
+            ])
+
+        case "/file":
+            guard let id = Int(req.query["id"] ?? ""), let index = Int(req.query["i"] ?? "") else {
+                return respond(400, json: ["error": "missing id or i"])
+            }
+            let snap: Snapshot? = DispatchQueue.main.sync { server.clipboard.snapshot(id: id) }
+            guard let snap = snap, index >= 0, index < snap.entries.count, !snap.entries[index].isDir else {
+                return respond(404, json: ["error": "not found"])
+            }
+            sendFile(snap.entries[index].abs)
+
+        default:
+            respond(404, json: ["error": "not found"])
+        }
+    }
+
+    private func respond(_ status: Int, json: [String: Any]) {
+        let body = (try? JSONSerialization.data(withJSONObject: json)) ?? Data()
+        sendHead(status, contentType: "application/json", length: Int64(body.count))
+        conn.send(content: body, completion: .contentProcessed { _ in self.conn.cancel() })
+    }
+
+    private func sendHead(_ status: Int, contentType: String, length: Int64) {
+        let reason = [200: "OK", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
+                      413: "Payload Too Large", 500: "Internal Server Error"][status] ?? "Error"
+        let head = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\n" +
+                   "Content-Length: \(length)\r\nConnection: close\r\n\r\n"
+        conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in })
+    }
+
+    private func sendFile(_ path: String) {
+        guard let handle = FileHandle(forReadingAtPath: path) else {
+            return respond(500, json: ["error": "cannot open file"])
+        }
+        let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)??.int64Value ?? 0
+        sendHead(200, contentType: "application/octet-stream", length: size)
+        sendChunk(handle)
+    }
+
+    private func sendChunk(_ handle: FileHandle) {
+        let data = handle.readData(ofLength: Connection.chunkSize)
+        if data.isEmpty {
+            handle.closeFile()
+            conn.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                      completion: .contentProcessed { _ in self.conn.cancel() })
+            return
+        }
+        conn.send(content: data, completion: .contentProcessed { error in
+            if error != nil {
+                handle.closeFile()
+                self.conn.cancel()
+                return
+            }
+            self.sendChunk(handle)
+        })
+    }
+}
+
+final class Server {
+    let config: Config
+    let clipboard: Clipboard
+    private let queue = DispatchQueue(label: "deskflow-files.server", attributes: .concurrent)
+    private var listener: NWListener?
+
+    init(config: Config, clipboard: Clipboard) {
+        self.config = config
+        self.clipboard = clipboard
+    }
+
+    func start() throws {
+        let listener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: config.port)!)
+        listener.newConnectionHandler = { conn in
+            let connQueue = DispatchQueue(label: "deskflow-files.conn")
+            Connection(conn, queue: connQueue, server: self).start()
+        }
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready: log("listening on port \(self.config.port)")
+            case .failed(let error): log("listener failed: \(error)"); exit(1)
+            default: break
+            }
+        }
+        listener.start(queue: queue)
+        self.listener = listener
+    }
+}
+
+// MARK: - Main
+
+let config = Config.load()
+let clipboard = Clipboard()
+let server = Server(config: config, clipboard: clipboard)
+
+Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { _ in clipboard.poll() }
+
+do {
+    try server.start()
+} catch {
+    log("cannot start server: \(error)")
+    exit(1)
+}
+
+RunLoop.main.run()
