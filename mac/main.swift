@@ -4,14 +4,21 @@
 // on demand. Nothing crosses the network when you copy: the receiver asks for
 // the files only when you press Ctrl+V in Windows Explorer.
 //
-// Endpoints (all require the header `X-Token: <token>`):
+// Security: mutual TLS. The agent presents its own certificate (the Windows
+// receiver pins its SHA-256 fingerprint) and only accepts clients whose
+// certificate fingerprint is listed in `trusted-clients`. A new client can be
+// registered only during a pairing window opened on the Mac with `pair.sh`.
+//
+// Endpoints:
 //   GET /status            -> clipboard change counter, seconds since last change, whether it holds files
 //   GET /manifest          -> list of files (recursive) for the current clipboard, with a snapshot id
 //   GET /file?id=N&i=K     -> raw bytes of entry K of snapshot N
 
 import AppKit
+import CryptoKit
 import Foundation
 import Network
+import Security
 
 // MARK: - Logging
 
@@ -26,8 +33,13 @@ func log(_ message: String) {
 
 struct Config {
     var port: UInt16 = 24801
-    var token: String = ""
     var maxTotalBytes: Int64 = 4 * 1024 * 1024 * 1024
+    var identityPath = ""        // PKCS#12 with the agent's certificate and key
+    var identityPassword = ""
+    var dir = ""                 // folder holding trusted-clients and the pairing file
+
+    var trustedClientsPath: String { dir + "/trusted-clients" }
+    var pairingPath: String { dir + "/pairing-until" }
 
     static func load() -> Config {
         var path = FileManager.default.homeDirectoryForCurrentUser
@@ -41,14 +53,82 @@ struct Config {
             exit(2)
         }
         var cfg = Config()
+        cfg.dir = (path as NSString).deletingLastPathComponent
         if let p = json["port"] as? Int, p > 0, p < 65536 { cfg.port = UInt16(p) }
-        if let t = json["token"] as? String { cfg.token = t }
         if let mb = json["maxTotalMB"] as? Int, mb > 0 { cfg.maxTotalBytes = Int64(mb) * 1024 * 1024 }
-        guard cfg.token.count >= 16 else {
-            log("token missing or too short (min 16 chars) in \(path)")
-            exit(2)
-        }
+        cfg.identityPath = (json["identity"] as? String) ?? (cfg.dir + "/server.p12")
+        cfg.identityPassword = (json["identityPassword"] as? String) ?? ""
         return cfg
+    }
+}
+
+// MARK: - TLS
+
+func sha256Hex(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+func loadIdentity(_ cfg: Config) -> SecIdentity {
+    guard let p12 = FileManager.default.contents(atPath: cfg.identityPath) else {
+        log("identity not found: \(cfg.identityPath) (run install.sh)")
+        exit(2)
+    }
+    var items: CFArray?
+    let options: [String: Any] = [
+        kSecImportExportPassphrase as String: cfg.identityPassword,
+        kSecImportToMemoryOnly as String: true,
+    ]
+    let status = SecPKCS12Import(p12 as CFData, options as CFDictionary, &items)
+    guard status == errSecSuccess,
+          let first = (items as? [[String: Any]])?.first,
+          let identity = first[kSecImportItemIdentity as String] else {
+        log("cannot import identity \(cfg.identityPath): OSStatus \(status)")
+        exit(2)
+    }
+    return identity as! SecIdentity
+}
+
+/// Decides, per TLS handshake, whether the client certificate is allowed in.
+final class ClientGate {
+    private let cfg: Config
+    private let lock = NSLock()
+
+    init(_ cfg: Config) { self.cfg = cfg }
+
+    func trusted() -> Set<String> {
+        guard let text = try? String(contentsOfFile: cfg.trustedClientsPath, encoding: .utf8) else { return [] }
+        var result = Set<String>()
+        for line in text.split(whereSeparator: \.isNewline) {
+            let fp = line.split(separator: "#").first.map(String.init)?
+                .trimmingCharacters(in: .whitespaces).lowercased().replacingOccurrences(of: ":", with: "") ?? ""
+            if fp.count == 64 { result.insert(fp) }
+        }
+        return result
+    }
+
+    func allow(_ fingerprint: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if trusted().contains(fingerprint) { return true }
+
+        // Pairing window: the first unknown client is registered and the window closes.
+        if let text = try? String(contentsOfFile: cfg.pairingPath, encoding: .utf8),
+           let until = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+           Date().timeIntervalSince1970 < until {
+            let line = "\(fingerprint)  # paired \(isoFormatter.string(from: Date()))\n"
+            if let handle = FileHandle(forWritingAtPath: cfg.trustedClientsPath) {
+                handle.seekToEndOfFile()
+                handle.write(line.data(using: .utf8)!)
+                handle.closeFile()
+            } else {
+                FileManager.default.createFile(atPath: cfg.trustedClientsPath, contents: line.data(using: .utf8),
+                                               attributes: [.posixPermissions: 0o600])
+            }
+            try? FileManager.default.removeItem(atPath: cfg.pairingPath)
+            log("paired new client \(fingerprint); pairing window closed")
+            return true
+        }
+        log("rejected client certificate \(fingerprint)")
+        return false
     }
 }
 
@@ -205,15 +285,6 @@ func parseRequest(_ head: Data) -> Request? {
     return Request(method: String(parts[0]), path: comps?.path ?? "/", query: query, headers: headers)
 }
 
-func constantTimeEquals(_ a: String, _ b: String) -> Bool {
-    let x = Array(a.utf8), y = Array(b.utf8)
-    var diff = UInt8(x.count == y.count ? 0 : 1)
-    for i in 0..<max(x.count, y.count) {
-        diff |= (i < x.count ? x[i] : 0) ^ (i < y.count ? y[i] : 0)
-    }
-    return diff == 0
-}
-
 final class Connection {
     private let conn: NWConnection
     private let queue: DispatchQueue
@@ -252,11 +323,6 @@ final class Connection {
         guard let req = parseRequest(head), req.method == "GET" else {
             return respond(400, json: ["error": "bad request"])
         }
-        guard constantTimeEquals(req.headers["x-token"] ?? "", server.config.token) else {
-            log("rejected request from \(conn.endpoint): bad token")
-            return respond(401, json: ["error": "unauthorized"])
-        }
-
         switch req.path {
         case "/status":
             let body: [String: Any] = DispatchQueue.main.sync {
@@ -306,7 +372,7 @@ final class Connection {
     }
 
     private func sendHead(_ status: Int, contentType: String, length: Int64) {
-        let reason = [200: "OK", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
+        let reason = [200: "OK", 400: "Bad Request", 404: "Not Found",
                       413: "Payload Too Large", 500: "Internal Server Error"][status] ?? "Error"
         let head = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\n" +
                    "Content-Length: \(length)\r\nConnection: close\r\n\r\n"
@@ -353,14 +419,30 @@ final class Server {
     }
 
     func start() throws {
-        let listener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: config.port)!)
+        let tls = NWProtocolTLS.Options()
+        let sec = tls.securityProtocolOptions
+        sec_protocol_options_set_local_identity(sec, sec_identity_create(loadIdentity(config))!)
+        sec_protocol_options_set_min_tls_protocol_version(sec, .TLSv12)
+        sec_protocol_options_set_peer_authentication_required(sec, true)
+        let gate = ClientGate(config)
+        sec_protocol_options_set_verify_block(sec, { _, trust, complete in
+            let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
+            guard let chain = SecTrustCopyCertificateChain(secTrust) as? [SecCertificate], let leaf = chain.first else {
+                return complete(false)
+            }
+            let fp = sha256Hex(SecCertificateCopyData(leaf) as Data)
+            complete(gate.allow(fp))
+        }, queue)
+
+        let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+        let listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: config.port)!)
         listener.newConnectionHandler = { conn in
             let connQueue = DispatchQueue(label: "deskflow-files.conn")
             Connection(conn, queue: connQueue, server: self).start()
         }
         listener.stateUpdateHandler = { state in
             switch state {
-            case .ready: log("listening on port \(self.config.port)")
+            case .ready: log("listening on port \(self.config.port) (mutual TLS)")
             case .failed(let error): log("listener failed: \(error)"); exit(1)
             default: break
             }

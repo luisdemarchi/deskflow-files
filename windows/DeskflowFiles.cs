@@ -5,6 +5,11 @@
 // agent, puts them on the Windows clipboard and lets the paste go through.
 // Every other Ctrl+V passes through untouched.
 //
+// Security: mutual TLS. The receiver authenticates with its own certificate
+// (created by install.ps1 in the current user's Windows certificate store, key
+// not exportable) and accepts the Mac only if its certificate matches the pinned
+// SHA-256 fingerprint.
+//
 // Written for C# 5 so it builds with the csc.exe that ships with Windows
 // (.NET Framework 4.x), no SDK needed. See install.ps1.
 
@@ -15,7 +20,10 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net;
+using System.Net.Security;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -29,7 +37,8 @@ namespace DeskflowFiles
         private static void Main()
         {
             bool createdNew;
-            using (var mutex = new Mutex(true, "deskflow-files-receiver", out createdNew))
+            bool test = Environment.GetCommandLineArgs().Length > 1 && Environment.GetCommandLineArgs()[1] == "--test";
+            using (var mutex = new Mutex(true, test ? "deskflow-files-receiver-test" : "deskflow-files-receiver", out createdNew))
             {
                 if (!createdNew) return;
                 Application.EnableVisualStyles();
@@ -44,6 +53,10 @@ namespace DeskflowFiles
                     MessageBox.Show(ex.Message, "deskflow-files", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
                 }
+                if (Environment.GetCommandLineArgs().Length > 1 && Environment.GetCommandLineArgs()[1] == "--test")
+                {
+                    Environment.Exit(Receiver.SelfTest(cfg));
+                }
                 Application.Run(new Receiver(cfg));
             }
         }
@@ -52,7 +65,8 @@ namespace DeskflowFiles
     internal sealed class Config
     {
         public string Server;          // host:port of the Mac agent
-        public string Token;
+        public string ServerFingerprint;   // SHA-256 of the Mac agent certificate, hex
+        public string ClientThumbprint;    // our certificate in CurrentUser\My
         public long MaxTotalBytes = 4L * 1024 * 1024 * 1024;
         public bool AllApps;           // false = only Explorer windows and the desktop
 
@@ -75,12 +89,14 @@ namespace DeskflowFiles
                 string key = line.Substring(0, eq).Trim().ToLowerInvariant();
                 string value = line.Substring(eq + 1).Trim();
                 if (key == "server") cfg.Server = value;
-                else if (key == "token") cfg.Token = value;
+                else if (key == "serverfingerprint") cfg.ServerFingerprint = value.Replace(":", "").ToLowerInvariant();
+                else if (key == "clientthumbprint") cfg.ClientThumbprint = value;
                 else if (key == "maxtotalmb") cfg.MaxTotalBytes = long.Parse(value) * 1024 * 1024;
                 else if (key == "allapps") cfg.AllApps = value == "1" || value.ToLowerInvariant() == "true";
             }
             if (string.IsNullOrEmpty(cfg.Server)) throw new Exception("'server' missing in " + path);
-            if (string.IsNullOrEmpty(cfg.Token) || cfg.Token.Length < 16) throw new Exception("'token' missing or too short in " + path);
+            if (string.IsNullOrEmpty(cfg.ServerFingerprint) || cfg.ServerFingerprint.Length != 64) throw new Exception("'serverFingerprint' missing or invalid in " + path);
+            if (string.IsNullOrEmpty(cfg.ClientThumbprint)) throw new Exception("'clientThumbprint' missing in " + path + "\nRun install.ps1 again.");
             if (cfg.Server.IndexOf(':') < 0) cfg.Server += ":24801";
             return cfg;
         }
@@ -386,9 +402,12 @@ namespace DeskflowFiles
         private volatile bool busy;
         private bool swallowVUp;
 
+        private readonly Tls tls;
+
         public Receiver(Config cfg)
         {
             this.cfg = cfg;
+            tls = new Tls(cfg);
             ui = new Control();
             ui.CreateControl();
             var unused = ui.Handle;
@@ -638,44 +657,34 @@ namespace DeskflowFiles
 
         // ---- HTTP ---------------------------------------------------------------
 
-        private HttpWebRequest NewRequest(string path, int timeoutMs)
-        {
-            var req = (HttpWebRequest)WebRequest.Create("http://" + cfg.Server + path);
-            req.Method = "GET";
-            req.Timeout = timeoutMs;
-            req.ReadWriteTimeout = 30000;
-            req.Proxy = null;
-            req.KeepAlive = false;
-            req.Headers["X-Token"] = cfg.Token;
-            return req;
-        }
-
         private object Get(string path, int timeoutMs)
         {
-            try
-            {
-                using (var resp = (HttpWebResponse)NewRequest(path, timeoutMs).GetResponse())
-                using (var reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                {
-                    return Json.Parse(reader.ReadToEnd());
-                }
-            }
-            catch (WebException ex)
-            {
-                var resp = ex.Response as HttpWebResponse;
-                if (resp != null && resp.StatusCode == HttpStatusCode.Unauthorized)
-                    throw new Exception("token recusado pelo Mac (confira o token no config.ini)");
-                throw;
-            }
+            return tls.Get(path, timeoutMs);
         }
 
         private void DownloadFile(string path, string localPath)
         {
-            using (var resp = (HttpWebResponse)NewRequest(path, 10000).GetResponse())
-            using (var input = resp.GetResponseStream())
-            using (var output = File.Create(localPath))
+            tls.DownloadFile(path, localPath);
+        }
+
+        /// <summary>install.ps1 runs "deskflow-files.exe --test": 0 ok, 2 Mac not trusted, 3 we are not paired, 1 other.</summary>
+        public static int SelfTest(Config cfg)
+        {
+            try
             {
-                input.CopyTo(output, 1024 * 1024);
+                new Tls(cfg).Get("/status", 5000);
+                Log.Write("self-test ok");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Log.Write("self-test failed: " + ex.Message);
+                if (ex.Message.StartsWith("PIN:")) return 2;
+                var web = ex as WebException;
+                if (web != null && (web.Status == WebExceptionStatus.SecureChannelFailure ||
+                                    web.Status == WebExceptionStatus.ReceiveFailure ||
+                                    web.Status == WebExceptionStatus.ConnectionClosed)) return 3;
+                return 1;
             }
         }
 
@@ -711,6 +720,87 @@ namespace DeskflowFiles
             catch (Exception ex)
             {
                 Log.Write("cleanup failed: " + ex.Message);
+            }
+        }
+    }
+
+    /// <summary>HTTPS to the Mac agent with our client certificate and a pinned server certificate.</summary>
+    internal sealed class Tls
+    {
+        private readonly Config cfg;
+        private readonly X509Certificate2 clientCert;
+
+        public Tls(Config cfg)
+        {
+            this.cfg = cfg;
+            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;   // TLS 1.2
+            var store = new X509Store(StoreName.My, StoreLocation.CurrentUser);
+            store.Open(OpenFlags.ReadOnly);
+            try
+            {
+                var found = store.Certificates.Find(X509FindType.FindByThumbprint, cfg.ClientThumbprint, false);
+                if (found.Count == 0) throw new Exception("client certificate " + cfg.ClientThumbprint + " not found in CurrentUser\\My; run install.ps1 again");
+                clientCert = found[0];
+            }
+            finally
+            {
+                store.Close();
+            }
+        }
+
+        public static string Sha256Hex(byte[] data)
+        {
+            using (var sha = SHA256.Create())
+            {
+                return BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "").ToLowerInvariant();
+            }
+        }
+
+        private HttpWebRequest NewRequest(string path, int timeoutMs)
+        {
+            var req = (HttpWebRequest)WebRequest.Create("https://" + cfg.Server + path);
+            req.Method = "GET";
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = 30000;
+            req.Proxy = null;
+            req.KeepAlive = false;
+            req.ClientCertificates.Add(clientCert);
+            string pinned = cfg.ServerFingerprint;
+            req.ServerCertificateValidationCallback = delegate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errors)
+            {
+                // Self-signed by design: trust comes from the pinned fingerprint, not from a CA.
+                bool ok = cert != null && Sha256Hex(cert.GetRawCertData()) == pinned;
+                if (!ok) Log.Write("Mac certificate does not match the pinned fingerprint");
+                return ok;
+            };
+            return req;
+        }
+
+        public object Get(string path, int timeoutMs)
+        {
+            try
+            {
+                using (var resp = (HttpWebResponse)NewRequest(path, timeoutMs).GetResponse())
+                using (var reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    return Json.Parse(reader.ReadToEnd());
+                }
+            }
+            catch (WebException ex)
+            {
+                if (ex.Status == WebExceptionStatus.TrustFailure)
+                    throw new Exception("PIN: o certificado do Mac não confere com o serverFingerprint do config.ini", ex);
+                throw;
+            }
+        }
+
+        public void DownloadFile(string path, string localPath)
+        {
+            using (var resp = (HttpWebResponse)NewRequest(path, 10000).GetResponse())
+            using (var input = resp.GetResponseStream())
+            using (var output = File.Create(localPath))
+            {
+                input.CopyTo(output, 1024 * 1024);
             }
         }
     }
