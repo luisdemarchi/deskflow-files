@@ -12,6 +12,8 @@ APP_DIR="$HOME/Library/Application Support/deskflow-files"
 PAIRING="$APP_DIR/pairing-until"
 TRUSTED="$APP_DIR/trusted-clients"
 
+count_trusted() { if [ -f "$TRUSTED" ]; then grep -c . "$TRUSTED" || true; else echo 0; fi; }
+
 case "${1:-}" in
   --close)
     rm -f "$PAIRING"
@@ -27,10 +29,10 @@ case "${1:-}" in
     echo $(( $(date +%s) + MINUTES * 60 )) > "$PAIRING"
     echo "Pairing window open for $MINUTES minute(s). Run install.ps1 on Windows now."
     echo "Waiting for a new client... (Ctrl+C stops waiting; the window stays open until it expires)"
-    BEFORE="$(grep -c . "$TRUSTED" 2>/dev/null || echo 0)"
+    BEFORE="$(count_trusted)"
     END=$(( $(date +%s) + MINUTES * 60 ))
     while [ "$(date +%s)" -lt "$END" ]; do
-      NOW="$(grep -c . "$TRUSTED" 2>/dev/null || echo 0)"
+      NOW="$(count_trusted)"
       if [ "$NOW" -gt "$BEFORE" ]; then
         echo "Paired: $(tail -1 "$TRUSTED")"
         exit 0
